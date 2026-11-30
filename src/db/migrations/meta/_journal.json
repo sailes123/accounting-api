@@ -155,6 +155,20 @@
       "when": 1791302741926,
       "tag": "0021_quiet_morbius",
       "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1796056765035,
+      "tag": "0022_sales_order_line_details",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1796057231287,
+      "tag": "0023_document_terms",
+      "breakpoints": true
     }
   ]
 }

@@ -634,13 +634,21 @@ export const DocType = zod.enum([
   "purchase_return",
 ]);
 
+export const LineDiscountType = zod.enum(["percent", "amount"]);
+
 export const DocumentItemInput = zod.object({
   name: zod.string().min(1),
   batch: zod.string().optional(),
   hsCode: zod.string().optional(),
   quantity: zod.number(),
   price: zod.number(),
-});
+  unit: zod.string().max(30).optional(),
+  discount: zod.number().min(0).optional(),
+  discountType: LineDiscountType.optional(),
+}).refine(
+  (item) => item.discountType !== "percent" || (item.discount ?? 0) <= 100,
+  { message: "Percentage discount cannot exceed 100", path: ["discount"] },
+);
 
 export const DocumentItemResponse = zod.object({
   id: zod.number(),
@@ -649,6 +657,9 @@ export const DocumentItemResponse = zod.object({
   hsCode: zod.string(),
   quantity: zod.number(),
   price: zod.number(),
+  unit: zod.string(),
+  discount: zod.number(),
+  discountType: LineDiscountType,
 });
 
 const documentFields = {
@@ -664,7 +675,9 @@ const documentFields = {
   taxPct: zod.number().optional(),
   discountPct: zod.number().optional(),
   advance: zod.number().optional(),
+  charges: zod.number().min(0).optional(),
   remarks: zod.string().optional(),
+  terms: zod.string().max(2000).optional(),
   reason: zod.string().optional(),
   status: zod.string().optional(),
   linkedDocNo: zod.string().optional(),
@@ -689,7 +702,9 @@ export const ListDocumentsResponseItem = zod.object({
   taxPct: zod.number(),
   discountPct: zod.number(),
   advance: zod.number(),
+  charges: zod.number(),
   remarks: zod.string(),
+  terms: zod.string(),
   status: zod.string(),
   items: zod.array(DocumentItemResponse),
   createdAt: zod.string(),

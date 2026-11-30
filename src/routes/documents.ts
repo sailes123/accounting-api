@@ -10,6 +10,9 @@ import {
   ListDocumentsQueryParams,
 } from "../lib/api";
 import { resolvePagination, buildMeta } from "../lib/pagination";
+import type { z } from "zod";
+
+type UpdateDocumentInput = z.infer<typeof UpdateDocumentBody>;
 import type { AuthRequest } from "../middlewares/auth";
 
 const router = Router();
@@ -22,6 +25,25 @@ function fmtItem(i: typeof documentItemsTable.$inferSelect) {
     hsCode: i.hsCode,
     quantity: Number(i.quantity),
     price: Number(i.price),
+    unit: i.unit,
+    discount: Number(i.discount),
+    discountType: i.discountType,
+  };
+}
+
+type ItemInput = NonNullable<UpdateDocumentInput["items"]>[number];
+
+function toItemRow(documentId: number, it: ItemInput) {
+  return {
+    documentId,
+    name: it.name,
+    batch: it.batch,
+    hsCode: it.hsCode,
+    quantity: String(it.quantity),
+    price: String(it.price),
+    unit: it.unit,
+    discount: it.discount === undefined ? undefined : String(it.discount),
+    discountType: it.discountType,
   };
 }
 
@@ -40,7 +62,9 @@ function fmt(d: typeof documentsTable.$inferSelect, items: (typeof documentItems
     taxPct: Number(d.taxPct),
     discountPct: Number(d.discountPct),
     advance: Number(d.advance),
+    charges: Number(d.charges),
     remarks: d.remarks,
+    terms: d.terms,
     reason: d.reason,
     status: d.status,
     linkedDocNo: d.linkedDocNo,
@@ -121,25 +145,100 @@ router.post("/", async (req, res) => {
           taxPct: rest.taxPct === undefined ? undefined : String(rest.taxPct),
           discountPct: rest.discountPct === undefined ? undefined : String(rest.discountPct),
           advance: rest.advance === undefined ? undefined : String(rest.advance),
+          charges: rest.charges === undefined ? undefined : String(rest.charges),
           paymentSplit: paymentSplit ? JSON.stringify(paymentSplit) : undefined,
         })
         .returning();
       const insertedItems = await tx
         .insert(documentItemsTable)
-        .values(items.map((it) => ({
-          documentId: doc.id,
-          name: it.name,
-          batch: it.batch,
-          hsCode: it.hsCode,
-          quantity: String(it.quantity),
-          price: String(it.price),
-        })))
+        .values(items.map((it) => toItemRow(doc.id, it)))
         .returning();
       return { doc, insertedItems };
     });
     res.status(201).json(fmt(result.doc, result.insertedItems));
   } catch (err) {
     req.log.error({ err }, "Failed to create document");
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+/** Today's date (YYYY-MM-DD) in Nepal time (UTC+5:45), so late-evening conversions get the right day. */
+function todayInNepal(): string {
+  return new Date(Date.now() + (5 * 60 + 45) * 60_000).toISOString().slice(0, 10);
+}
+
+/**
+ * Convert a pending sales order into a sales invoice. In one transaction:
+ * create the invoice (header + items copied from the order) and mark the order "Converted".
+ */
+router.post("/:id/convert", async (req, res) => {
+  const userId = (req as AuthRequest).userId!;
+  const parsed = GetDocumentParams.safeParse({ id: Number(req.params.id) });
+  if (!parsed.success || !Number.isInteger(parsed.data.id) || parsed.data.id <= 0) {
+    res.status(400).json({ error: "Invalid id" });
+    return;
+  }
+  try {
+    const result = await db.transaction(async (tx) => {
+      const [order] = await tx
+        .select()
+        .from(documentsTable)
+        .where(and(eq(documentsTable.id, parsed.data.id), eq(documentsTable.userId, userId)))
+        .for("update");
+      if (!order) return { status: 404 as const, error: "Not found" };
+      if (order.docType !== "sales_order") return { status: 422 as const, error: "Only sales orders can be converted" };
+      if (order.status !== "Pending") return { status: 409 as const, error: "Only pending sales orders can be converted" };
+
+      const orderItems = await tx.select().from(documentItemsTable).where(eq(documentItemsTable.documentId, order.id));
+      const [{ count }] = await tx
+        .select({ count: sql<string>`count(*)` })
+        .from(documentsTable)
+        .where(and(eq(documentsTable.userId, userId), eq(documentsTable.docType, "sales_invoice")));
+      const seq = Number(count) + 1;
+      const today = todayInNepal();
+
+      const [invoice] = await tx
+        .insert(documentsTable)
+        .values({
+          userId,
+          docType: "sales_invoice",
+          sn: String(seq),
+          docNo: `INV-${today.slice(0, 4)}-${String(seq).padStart(3, "0")}`,
+          docDate: today,
+          dueDate: order.supplyDate,
+          customerId: order.customerId,
+          reference: order.docNo,
+          linkedDocNo: order.docNo,
+          taxPct: order.taxPct,
+          discountPct: order.discountPct,
+          advance: order.advance,
+          charges: order.charges,
+          remarks: order.remarks,
+          terms: order.terms,
+          status: "Pending",
+        })
+        .returning();
+
+      const invoiceItems = orderItems.length === 0 ? [] : await tx
+        .insert(documentItemsTable)
+        .values(orderItems.map(({ id: _id, documentId: _documentId, ...item }) => ({ ...item, documentId: invoice.id })))
+        .returning();
+
+      await tx
+        .update(documentsTable)
+        .set({ status: "Converted", linkedDocNo: invoice.docNo })
+        .where(eq(documentsTable.id, order.id));
+
+      return { status: 201 as const, invoice, invoiceItems };
+    });
+
+    if ("error" in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.status(201).json(fmt(result.invoice, result.invoiceItems));
+  } catch (err) {
+    req.log.error({ err }, "Failed to convert sales order");
     res.status(500).json({ error: "Internal server error" });
   }
 });
@@ -197,7 +296,9 @@ router.patch("/:id", async (req, res) => {
   if (rest.taxPct !== undefined) updates.taxPct = String(rest.taxPct);
   if (rest.discountPct !== undefined) updates.discountPct = String(rest.discountPct);
   if (rest.advance !== undefined) updates.advance = String(rest.advance);
+  if (rest.charges !== undefined) updates.charges = String(rest.charges);
   if (rest.remarks !== undefined) updates.remarks = rest.remarks;
+  if (rest.terms !== undefined) updates.terms = rest.terms;
   if (rest.reason !== undefined) updates.reason = rest.reason;
   if (rest.status !== undefined) updates.status = rest.status;
   if (rest.linkedDocNo !== undefined) updates.linkedDocNo = rest.linkedDocNo;
@@ -216,14 +317,7 @@ router.patch("/:id", async (req, res) => {
         await tx.delete(documentItemsTable).where(eq(documentItemsTable.documentId, doc.id));
         const insertedItems = await tx
           .insert(documentItemsTable)
-          .values(items.map((it) => ({
-            documentId: doc.id,
-            name: it.name,
-            batch: it.batch,
-            hsCode: it.hsCode,
-            quantity: String(it.quantity),
-            price: String(it.price),
-          })))
+          .values(items.map((it) => toItemRow(doc.id, it)))
           .returning();
         return { doc, docItems: insertedItems };
       }

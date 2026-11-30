@@ -30,13 +30,18 @@ export const documentsTable = pgTable("documents", {
   taxPct: numeric("tax_pct", { precision: 5, scale: 2 }).notNull().default("13"),
   discountPct: numeric("discount_pct", { precision: 5, scale: 2 }).notNull().default("0"),
   advance: numeric("advance", { precision: 12, scale: 2 }).notNull().default("0"),
+  // Extra charges (delivery, packing, ...) added on top of the taxed total.
+  charges: numeric("charges", { precision: 12, scale: 2 }).notNull().default("0"),
   remarks: text("remarks").notNull().default(""),
+  terms: text("terms").notNull().default(""),
   reason: text("reason"),
   status: text("status").notNull().default("Pending"),
   linkedDocNo: text("linked_doc_no"),
   paymentSplit: text("payment_split"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
+
+export const LINE_DISCOUNT_TYPES = ["percent", "amount"] as const;
 
 export const documentItemsTable = pgTable("document_items", {
   id: serial("id").primaryKey(),
@@ -46,6 +51,10 @@ export const documentItemsTable = pgTable("document_items", {
   hsCode: text("hs_code").notNull().default(""),
   quantity: numeric("quantity", { precision: 12, scale: 2 }).notNull().default("1"),
   price: numeric("price", { precision: 12, scale: 2 }).notNull().default("0"),
+  unit: text("unit").notNull().default(""),
+  // `discount` is a percentage when discountType = "percent", otherwise a fixed amount.
+  discount: numeric("discount", { precision: 12, scale: 2 }).notNull().default("0"),
+  discountType: text("discount_type", { enum: LINE_DISCOUNT_TYPES }).notNull().default("percent"),
 });
 
 export const insertDocumentSchema = createInsertSchema(documentsTable).omit({

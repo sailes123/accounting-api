@@ -1,0 +1,1 @@
+ALTER TABLE "documents" ADD COLUMN "terms" text DEFAULT '' NOT NULL;
