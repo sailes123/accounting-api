@@ -5,6 +5,8 @@ export * from "./categories";
 export * from "./units";
 export * from "./documents";
 export * from "./payments";
+export * from "./payment-splits";
+export * from "./document-payment-splits";
 export * from "./manufacture";
 export * from "./party";
 export * from "./company-settings";

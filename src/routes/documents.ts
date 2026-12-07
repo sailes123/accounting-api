@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { db, documentsTable, documentItemsTable } from "../db";
+import { db, documentsTable, documentItemsTable, documentPaymentSplitsTable } from "../db";
 import { eq, desc, and, inArray, sql } from "drizzle-orm";
 import {
   CreateDocumentBody,
@@ -10,6 +10,7 @@ import {
   ListDocumentsQueryParams,
 } from "../lib/api";
 import { resolvePagination, buildMeta } from "../lib/pagination";
+import { amountMatchesSplits, fmtSplit, splitTotal } from "../lib/payment-splits";
 import type { z } from "zod";
 
 type UpdateDocumentInput = z.infer<typeof UpdateDocumentBody>;
@@ -47,7 +48,35 @@ function toItemRow(documentId: number, it: ItemInput) {
   };
 }
 
-function fmt(d: typeof documentsTable.$inferSelect, items: (typeof documentItemsTable.$inferSelect)[]) {
+type SplitRow = typeof documentPaymentSplitsTable.$inferSelect;
+type SplitInput = NonNullable<UpdateDocumentInput["paymentSplits"]>[number];
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+const SPLITS_MISMATCH = "Payment splits must add up to the advance amount";
+
+/** Payment splits of the given documents, for this user only, grouped by document id. */
+async function loadSplits(userId: number, documentIds: number[], tx: Tx | typeof db = db) {
+  const byDoc = new Map<number, SplitRow[]>();
+  if (documentIds.length === 0) return byDoc;
+  const rows = await tx
+    .select()
+    .from(documentPaymentSplitsTable)
+    .where(and(eq(documentPaymentSplitsTable.userId, userId), inArray(documentPaymentSplitsTable.documentId, documentIds)))
+    .orderBy(documentPaymentSplitsTable.id);
+  for (const row of rows) byDoc.set(row.documentId, [...(byDoc.get(row.documentId) ?? []), row]);
+  return byDoc;
+}
+
+/** Insert the splits of a document that was just created or confirmed to belong to `userId`. */
+async function insertSplits(tx: Tx, userId: number, documentId: number, splits: SplitInput[]): Promise<SplitRow[]> {
+  if (splits.length === 0) return [];
+  return tx
+    .insert(documentPaymentSplitsTable)
+    .values(splits.map((s) => ({ userId, documentId, mode: s.mode, depositTo: s.depositTo, reference: s.reference, amount: s.amount.toFixed(2) })))
+    .returning();
+}
+
+function fmt(d: typeof documentsTable.$inferSelect, items: (typeof documentItemsTable.$inferSelect)[], splits: SplitRow[] = []) {
   return {
     id: d.id,
     docType: d.docType,
@@ -70,6 +99,7 @@ function fmt(d: typeof documentsTable.$inferSelect, items: (typeof documentItems
     linkedDocNo: d.linkedDocNo,
     paymentSplit: d.paymentSplit ? (JSON.parse(d.paymentSplit) as Record<string, number>) : undefined,
     items: items.map(fmtItem),
+    paymentSplits: splits.map(fmtSplit),
     createdAt: d.createdAt.toISOString(),
   };
 }
@@ -117,8 +147,9 @@ router.get("/", async (req, res) => {
       itemsByDoc.set(item.documentId, list);
     }
 
+    const splits = await loadSplits(userId, docs.map((d) => d.id));
     res.json({
-      data: docs.map((d) => fmt(d, itemsByDoc.get(d.id) ?? [])),
+      data: docs.map((d) => fmt(d, itemsByDoc.get(d.id) ?? [], splits.get(d.id))),
       meta: buildMeta(page, limit, Number(total)),
     });
   } catch (err) {
@@ -134,7 +165,12 @@ router.post("/", async (req, res) => {
     res.status(400).json({ error: "Invalid request body" });
     return;
   }
-  const { items, paymentSplit, ...rest } = parsed.data;
+  const { items, paymentSplit, paymentSplits, ...rest } = parsed.data;
+  const hasSplits = Boolean(paymentSplits?.length);
+  if (paymentSplits && hasSplits && !amountMatchesSplits(rest.advance, paymentSplits)) {
+    res.status(400).json({ error: SPLITS_MISMATCH });
+    return;
+  }
   try {
     const result = await db.transaction(async (tx) => {
       const [doc] = await tx
@@ -144,7 +180,8 @@ router.post("/", async (req, res) => {
           ...rest,
           taxPct: rest.taxPct === undefined ? undefined : String(rest.taxPct),
           discountPct: rest.discountPct === undefined ? undefined : String(rest.discountPct),
-          advance: rest.advance === undefined ? undefined : String(rest.advance),
+          // With splits, the amount received is their sum, worked out here.
+          advance: paymentSplits && hasSplits ? splitTotal(paymentSplits) : rest.advance === undefined ? undefined : String(rest.advance),
           charges: rest.charges === undefined ? undefined : String(rest.charges),
           paymentSplit: paymentSplit ? JSON.stringify(paymentSplit) : undefined,
         })
@@ -153,9 +190,10 @@ router.post("/", async (req, res) => {
         .insert(documentItemsTable)
         .values(items.map((it) => toItemRow(doc.id, it)))
         .returning();
-      return { doc, insertedItems };
+      const insertedSplits = await insertSplits(tx, userId, doc.id, paymentSplits ?? []);
+      return { doc, insertedItems, insertedSplits };
     });
-    res.status(201).json(fmt(result.doc, result.insertedItems));
+    res.status(201).json(fmt(result.doc, result.insertedItems, result.insertedSplits));
   } catch (err) {
     req.log.error({ err }, "Failed to create document");
     res.status(500).json({ error: "Internal server error" });
@@ -263,7 +301,8 @@ router.get("/:id", async (req, res) => {
       .select()
       .from(documentItemsTable)
       .where(eq(documentItemsTable.documentId, doc.id));
-    res.json(fmt(doc, items));
+    const splits = await loadSplits(userId, [doc.id]);
+    res.json(fmt(doc, items, splits.get(doc.id)));
   } catch (err) {
     req.log.error({ err }, "Failed to get document");
     res.status(500).json({ error: "Internal server error" });
@@ -282,7 +321,11 @@ router.patch("/:id", async (req, res) => {
     res.status(400).json({ error: "Invalid request body" });
     return;
   }
-  const { items, paymentSplit, ...rest } = parsed.data;
+  const { items, paymentSplit, paymentSplits, ...rest } = parsed.data;
+  if (paymentSplits?.length && !amountMatchesSplits(rest.advance, paymentSplits)) {
+    res.status(400).json({ error: SPLITS_MISMATCH });
+    return;
+  }
   const updates: Record<string, unknown> = {};
   if (rest.docType !== undefined) updates.docType = rest.docType;
   if (rest.sn !== undefined) updates.sn = rest.sn;
@@ -303,6 +346,7 @@ router.patch("/:id", async (req, res) => {
   if (rest.status !== undefined) updates.status = rest.status;
   if (rest.linkedDocNo !== undefined) updates.linkedDocNo = rest.linkedDocNo;
   if (paymentSplit !== undefined) updates.paymentSplit = JSON.stringify(paymentSplit);
+  if (paymentSplits?.length) updates.advance = splitTotal(paymentSplits);
 
   try {
     const result = await db.transaction(async (tx) => {
@@ -313,22 +357,33 @@ router.patch("/:id", async (req, res) => {
         .returning();
       if (!doc) return null;
 
+      // The update above is scoped to the caller, so the splits are only replaced on their own document.
+      let docSplits: SplitRow[];
+      if (paymentSplits) {
+        await tx
+          .delete(documentPaymentSplitsTable)
+          .where(and(eq(documentPaymentSplitsTable.documentId, doc.id), eq(documentPaymentSplitsTable.userId, userId)));
+        docSplits = await insertSplits(tx, userId, doc.id, paymentSplits);
+      } else {
+        docSplits = (await loadSplits(userId, [doc.id], tx)).get(doc.id) ?? [];
+      }
+
       if (items) {
         await tx.delete(documentItemsTable).where(eq(documentItemsTable.documentId, doc.id));
         const insertedItems = await tx
           .insert(documentItemsTable)
           .values(items.map((it) => toItemRow(doc.id, it)))
           .returning();
-        return { doc, docItems: insertedItems };
+        return { doc, docItems: insertedItems, docSplits };
       }
       const docItems = await tx.select().from(documentItemsTable).where(eq(documentItemsTable.documentId, doc.id));
-      return { doc, docItems };
+      return { doc, docItems, docSplits };
     });
     if (!result) {
       res.status(404).json({ error: "Not found" });
       return;
     }
-    res.json(fmt(result.doc, result.docItems));
+    res.json(fmt(result.doc, result.docItems, result.docSplits));
   } catch (err) {
     req.log.error({ err }, "Failed to update document");
     res.status(500).json({ error: "Internal server error" });

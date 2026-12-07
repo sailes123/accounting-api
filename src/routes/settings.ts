@@ -2,6 +2,7 @@ import { Router } from "express";
 import { eq } from "drizzle-orm";
 import { z } from "zod/v4";
 import { companySettingsTable, db } from "../db";
+import { formatPaymentSettings, paymentSettingsSchema } from "../lib/payment-settings";
 import type { AuthRequest } from "../middlewares/auth";
 
 const router = Router();
@@ -74,6 +75,33 @@ router.patch("/company/fiscal-year", async (req, res) => {
   } catch (err) {
     req.log.error({ err }, "Failed to update fiscal year");
     res.status(500).json({ error: "Unable to update fiscal year" });
+  }
+});
+
+router.get("/payment-modes", async (req, res) => {
+  const userId = (req as AuthRequest).userId!;
+  try {
+    const [settings] = await db.select().from(companySettingsTable).where(eq(companySettingsTable.userId, userId));
+    res.json(formatPaymentSettings(settings));
+  } catch (err) {
+    req.log.error({ err }, "Failed to get payment settings");
+    res.status(500).json({ error: "Unable to load payment settings" });
+  }
+});
+
+router.put("/payment-modes", async (req, res) => {
+  const userId = (req as AuthRequest).userId!;
+  const parsed = paymentSettingsSchema.safeParse(req.body);
+  if (!parsed.success) return void res.status(400).json({ error: "Invalid payment settings", details: parsed.error.flatten() });
+  try {
+    const values = { paymentModes: [...new Set(parsed.data.modes)], paymentBanks: parsed.data.banks, paymentWallets: parsed.data.wallets };
+    const [settings] = await db.insert(companySettingsTable).values({ userId, ...values })
+      .onConflictDoUpdate({ target: companySettingsTable.userId, set: { ...values, updatedAt: new Date() } })
+      .returning();
+    res.json(formatPaymentSettings(settings));
+  } catch (err) {
+    req.log.error({ err }, "Failed to update payment settings");
+    res.status(500).json({ error: "Unable to update payment settings" });
   }
 });
 

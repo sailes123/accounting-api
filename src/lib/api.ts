@@ -662,6 +662,33 @@ export const DocumentItemResponse = zod.object({
   discountType: LineDiscountType,
 });
 
+export const PaymentMode = zod.enum(["Cash", "Online Transfer", "Bank Transfer", "Cheque"]);
+
+/** One part of a payment, paid in a single mode. */
+export const PaymentSplitInput = zod.object({
+  mode: PaymentMode,
+  depositTo: zod.string().trim().max(100).default(""),
+  reference: zod.string().trim().max(100).default(""),
+  amount: zod.number().positive().max(999_999_999_999),
+});
+
+export const PaymentSplitItem = zod.object({
+  id: zod.number(),
+  mode: PaymentMode,
+  depositTo: zod.string(),
+  reference: zod.string(),
+  amount: zod.number(),
+});
+
+/** Up to 10 splits; when sent, the payment's amount is their sum (and must match `amount` if that is sent too). */
+const PaymentSplits = zod.array(PaymentSplitInput).min(1).max(10);
+
+/**
+ * How the money on a sales order / return was paid. May be empty (clears the splits).
+ * When sent, the document's `advance` is set to their sum (400 if `advance` is sent and differs).
+ */
+const DocumentPaymentSplits = zod.array(PaymentSplitInput).max(10);
+
 const documentFields = {
   docType: DocType,
   sn: zod.string().optional(),
@@ -707,6 +734,7 @@ export const ListDocumentsResponseItem = zod.object({
   terms: zod.string(),
   status: zod.string(),
   items: zod.array(DocumentItemResponse),
+  paymentSplits: zod.array(PaymentSplitItem),
   createdAt: zod.string(),
 });
 export const ListDocumentsResponse = paginated(ListDocumentsResponseItem);
@@ -717,6 +745,7 @@ export const ListDocumentsResponse = paginated(ListDocumentsResponseItem);
 export const CreateDocumentBody = zod.object({
   ...documentFields,
   items: zod.array(DocumentItemInput).min(1),
+  paymentSplits: DocumentPaymentSplits.optional(),
 });
 
 /**
@@ -740,6 +769,7 @@ export const UpdateDocumentBody = zod.object({
   docType: DocType.optional(),
   docDate: zod.string().min(1).optional(),
   items: zod.array(DocumentItemInput).min(1).optional(),
+  paymentSplits: DocumentPaymentSplits.optional(),
 });
 
 export const UpdateDocumentResponse = ListDocumentsResponseItem;
@@ -776,6 +806,7 @@ export const ListPaymentsResponseItem = zod.object({
   amount: zod.number(),
   method: zod.string(),
   remarks: zod.string(),
+  splits: zod.array(PaymentSplitItem),
   createdAt: zod.string(),
 });
 export const ListPaymentsResponse = paginated(ListPaymentsResponseItem);
@@ -793,6 +824,7 @@ export const CreatePaymentBody = zod.object({
   amount: zod.number(),
   method: zod.string().optional(),
   remarks: zod.string().optional(),
+  splits: PaymentSplits.optional(),
 });
 
 /**
@@ -820,6 +852,7 @@ export const UpdatePaymentBody = zod.object({
   amount: zod.number().optional(),
   method: zod.string().optional(),
   remarks: zod.string().optional(),
+  splits: PaymentSplits.optional(),
 });
 
 export const UpdatePaymentResponse = ListPaymentsResponseItem;

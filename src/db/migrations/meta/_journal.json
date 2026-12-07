@@ -169,6 +169,20 @@
       "when": 1796057231287,
       "tag": "0023_document_terms",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1796662862223,
+      "tag": "0024_payment_splits",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1796664845231,
+      "tag": "0025_payment_modes_settings",
+      "breakpoints": true
     }
   ]
 }
