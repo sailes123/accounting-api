@@ -398,12 +398,23 @@ router.delete("/:id", async (req, res) => {
     return;
   }
   try {
-    await db.transaction(async (tx) => {
-      await tx.delete(documentItemsTable).where(eq(documentItemsTable.documentId, parsed.data.id));
+    const deleted = await db.transaction(async (tx) => {
+      // Confirm the document belongs to the caller before touching its items (tenant isolation).
+      const [doc] = await tx
+        .select({ id: documentsTable.id })
+        .from(documentsTable)
+        .where(and(eq(documentsTable.id, parsed.data.id), eq(documentsTable.userId, userId)));
+      if (!doc) return false;
+      await tx.delete(documentItemsTable).where(eq(documentItemsTable.documentId, doc.id));
       await tx
         .delete(documentsTable)
-        .where(and(eq(documentsTable.id, parsed.data.id), eq(documentsTable.userId, userId)));
+        .where(and(eq(documentsTable.id, doc.id), eq(documentsTable.userId, userId)));
+      return true;
     });
+    if (!deleted) {
+      res.status(404).json({ error: "Not found" });
+      return;
+    }
     res.status(204).send();
   } catch (err) {
     req.log.error({ err }, "Failed to delete document");
