@@ -28,6 +28,8 @@ function fmt(p: typeof partiesTable.$inferSelect) {
     panNumber: p.panNumber,
     remarks: p.remarks,
     balance: Number(p.balance),
+    /** Running balance from documents and payments; the opening balance above is not included. */
+    ledgerBalance: Number(p.ledgerBalance),
     balanceDirection: p.balanceDirection,
     balanceAsOfDate: p.balanceAsOfDate,
     creditLimit: p.creditLimit === null ? null : Number(p.creditLimit),

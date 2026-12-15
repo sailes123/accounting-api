@@ -183,6 +183,13 @@
       "when": 1796664845231,
       "tag": "0025_payment_modes_settings",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1797346941687,
+      "tag": "0026_document_ledger_and_stock",
+      "breakpoints": true
     }
   ]
 }

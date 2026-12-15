@@ -25,6 +25,8 @@ export const partiesTable = pgTable("parties", {
   balance: numeric("balance", { precision: 12, scale: 2 }).notNull().default("0"),
   balanceDirection: text("balance_direction", { enum: ["receive", "give"] }),
   balanceAsOfDate: text("balance_as_of_date"),
+  /** Running balance from documents and payments (see lib/document-posting.ts). Positive: the party owes us. */
+  ledgerBalance: numeric("ledger_balance", { precision: 14, scale: 2 }).notNull().default("0"),
   creditLimit: numeric("credit_limit", { precision: 12, scale: 2 }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });

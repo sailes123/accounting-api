@@ -637,6 +637,8 @@ export const DocType = zod.enum([
 export const LineDiscountType = zod.enum(["percent", "amount"]);
 
 export const DocumentItemInput = zod.object({
+  /** The product sold or bought. Null for a line typed in by hand (no stock change). */
+  productId: zod.number().int().positive().nullish(),
   name: zod.string().min(1),
   batch: zod.string().optional(),
   hsCode: zod.string().optional(),
@@ -652,6 +654,7 @@ export const DocumentItemInput = zod.object({
 
 export const DocumentItemResponse = zod.object({
   id: zod.number(),
+  productId: zod.number().nullable(),
   name: zod.string(),
   batch: zod.string(),
   hsCode: zod.string(),

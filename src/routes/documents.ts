@@ -11,6 +11,8 @@ import {
 } from "../lib/api";
 import { resolvePagination, buildMeta } from "../lib/pagination";
 import { amountMatchesSplits, fmtSplit, splitTotal } from "../lib/payment-splits";
+import { computePosting, isPosted, type Posting, type PostingDocType, type PostingLine } from "../lib/document-posting";
+import { applyEffect, NO_EFFECT, ownsAll, STOCK_ACTIVITY, type StoredEffect } from "../lib/document-ledger";
 import type { z } from "zod";
 
 type UpdateDocumentInput = z.infer<typeof UpdateDocumentBody>;
@@ -18,9 +20,15 @@ import type { AuthRequest } from "../middlewares/auth";
 
 const router = Router();
 
-function fmtItem(i: typeof documentItemsTable.$inferSelect) {
+type DocRow = typeof documentsTable.$inferSelect;
+type ItemRow = typeof documentItemsTable.$inferSelect;
+
+const UNKNOWN_REFERENCE = "Customer, vendor or product not found";
+
+function fmtItem(i: ItemRow) {
   return {
     id: i.id,
+    productId: i.productId,
     name: i.name,
     batch: i.batch,
     hsCode: i.hsCode,
@@ -37,6 +45,7 @@ type ItemInput = NonNullable<UpdateDocumentInput["items"]>[number];
 function toItemRow(documentId: number, it: ItemInput) {
   return {
     documentId,
+    productId: it.productId ?? null,
     name: it.name,
     batch: it.batch,
     hsCode: it.hsCode,
@@ -76,7 +85,7 @@ async function insertSplits(tx: Tx, userId: number, documentId: number, splits: 
     .returning();
 }
 
-function fmt(d: typeof documentsTable.$inferSelect, items: (typeof documentItemsTable.$inferSelect)[], splits: SplitRow[] = []) {
+function fmt(d: DocRow, items: ItemRow[], splits: SplitRow[] = []) {
   return {
     id: d.id,
     docType: d.docType,
@@ -102,6 +111,84 @@ function fmt(d: typeof documentsTable.$inferSelect, items: (typeof documentItems
     paymentSplits: splits.map(fmtSplit),
     createdAt: d.createdAt.toISOString(),
   };
+}
+
+/* ─── Effects on party balances and stock ─────────────────────────────────────────────────────── */
+
+/** A line as the posting rules read it (DB rows hold numeric strings). */
+function postingLine(it: { productId?: number | null; quantity: number | string; price: number | string; discount?: number | string | null; discountType?: "percent" | "amount" | null }): PostingLine {
+  return {
+    productId: it.productId ?? null,
+    quantity: Number(it.quantity),
+    price: Number(it.price),
+    discount: Number(it.discount ?? 0),
+    discountType: it.discountType ?? "percent",
+  };
+}
+
+/** Sum of a document's per-mode payment split (`paymentSplit`), in rupees. */
+function paidOnInvoiceOf(raw: string | null): number {
+  const split = raw ? (JSON.parse(raw) as Record<string, number>) : {};
+  return Object.values(split).reduce((sum, n) => sum + (Number(n) || 0), 0);
+}
+
+/** The effect a saved document has now, as it was stored the last time it was written. */
+function storedEffectOf(doc: DocRow, items: ItemRow[]): StoredEffect {
+  return {
+    partyId: doc.customerId ?? doc.vendorId ?? null,
+    ledger: Number(doc.ledgerEffect),
+    stock: items.map((i) => ({ productId: i.productId, change: Number(i.stockEffect) })),
+  };
+}
+
+const activityOf = (doc: Pick<DocRow, "docType" | "docNo" | "sn" | "status">) => {
+  const what = `${STOCK_ACTIVITY[doc.docType] ?? "Document"} ${doc.docNo || doc.sn}`;
+  return isPosted(doc.status) ? what : `Reversed ${what}`;
+};
+
+/**
+ * Store what a saved document now does to the books and move the party balance and stock from
+ * `before` to that. Runs inside the caller's transaction, after the document and its items are written.
+ */
+async function settleDocument(tx: Tx, userId: number, before: StoredEffect, doc: DocRow, items: ItemRow[]): Promise<Posting> {
+  const posting = computePosting({
+    docType: doc.docType as PostingDocType,
+    status: doc.status,
+    customerId: doc.customerId,
+    vendorId: doc.vendorId,
+    discountPct: Number(doc.discountPct),
+    taxPct: Number(doc.taxPct),
+    charges: Number(doc.charges),
+    advance: Number(doc.advance),
+    paidOnInvoice: paidOnInvoiceOf(doc.paymentSplit),
+    lines: items.map(postingLine),
+  });
+  await tx
+    .update(documentsTable)
+    .set({ ledgerEffect: posting.ledgerEffect.toFixed(2) })
+    .where(and(eq(documentsTable.id, doc.id), eq(documentsTable.userId, userId)));
+  for (const [i, item] of items.entries()) {
+    await tx
+      .update(documentItemsTable)
+      .set({ stockEffect: posting.lineStockEffects[i].toFixed(2) })
+      .where(eq(documentItemsTable.id, item.id));
+  }
+  await applyEffect(tx, userId, activityOf(doc), before, {
+    partyId: posting.partyId,
+    ledger: posting.ledgerEffect,
+    stock: items.map((item, i) => ({ productId: item.productId, change: posting.lineStockEffects[i] })),
+  });
+  return posting;
+}
+
+/** Answer for a request whose customer, vendor or product id is not the user's. */
+const refused = { status: 400 as const, error: UNKNOWN_REFERENCE };
+
+/**
+ * Today's date (YYYY-MM-DD) in Nepal time (UTC+5:45), so late-evening conversions get the right day.
+ */
+function todayInNepal(): string {
+  return new Date(Date.now() + (5 * 60 + 45) * 60_000).toISOString().slice(0, 10);
 }
 
 router.get("/", async (req, res) => {
@@ -140,7 +227,7 @@ router.get("/", async (req, res) => {
       .from(documentItemsTable)
       .where(inArray(documentItemsTable.documentId, docs.map((d) => d.id)));
 
-    const itemsByDoc = new Map<number, (typeof documentItemsTable.$inferSelect)[]>();
+    const itemsByDoc = new Map<number, ItemRow[]>();
     for (const item of items) {
       const list = itemsByDoc.get(item.documentId) ?? [];
       list.push(item);
@@ -173,6 +260,7 @@ router.post("/", async (req, res) => {
   }
   try {
     const result = await db.transaction(async (tx) => {
+      if (!(await ownsAll(tx, userId, [rest.customerId, rest.vendorId], items.map((i) => i.productId)))) return refused;
       const [doc] = await tx
         .insert(documentsTable)
         .values({
@@ -191,19 +279,21 @@ router.post("/", async (req, res) => {
         .values(items.map((it) => toItemRow(doc.id, it)))
         .returning();
       const insertedSplits = await insertSplits(tx, userId, doc.id, paymentSplits ?? []);
-      return { doc, insertedItems, insertedSplits };
+      // Worked out from the saved row, so the server's defaults (tax, status) count.
+      const [saved] = await tx.select().from(documentsTable).where(eq(documentsTable.id, doc.id));
+      await settleDocument(tx, userId, NO_EFFECT, saved, insertedItems);
+      return { status: 201 as const, doc: saved, insertedItems, insertedSplits };
     });
+    if ("error" in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
     res.status(201).json(fmt(result.doc, result.insertedItems, result.insertedSplits));
   } catch (err) {
     req.log.error({ err }, "Failed to create document");
     res.status(500).json({ error: "Internal server error" });
   }
 });
-
-/** Today's date (YYYY-MM-DD) in Nepal time (UTC+5:45), so late-evening conversions get the right day. */
-function todayInNepal(): string {
-  return new Date(Date.now() + (5 * 60 + 45) * 60_000).toISOString().slice(0, 10);
-}
 
 /**
  * Convert a pending sales order into a sales invoice. In one transaction:
@@ -259,8 +349,11 @@ router.post("/:id/convert", async (req, res) => {
 
       const invoiceItems = orderItems.length === 0 ? [] : await tx
         .insert(documentItemsTable)
-        .values(orderItems.map(({ id: _id, documentId: _documentId, ...item }) => ({ ...item, documentId: invoice.id })))
+        .values(orderItems.map(({ id: _id, documentId: _documentId, stockEffect: _stockEffect, ...item }) => ({ ...item, documentId: invoice.id })))
         .returning();
+
+      // The invoice is posted from now on: it moves the customer's balance and the stock of its products.
+      await settleDocument(tx, userId, NO_EFFECT, invoice, invoiceItems);
 
       await tx
         .update(documentsTable)
@@ -350,12 +443,25 @@ router.patch("/:id", async (req, res) => {
 
   try {
     const result = await db.transaction(async (tx) => {
+      // Lock the document, then read what it did before this change, so that change can be reversed exactly.
+      const [before] = await tx
+        .select()
+        .from(documentsTable)
+        .where(and(eq(documentsTable.id, idParsed.data.id), eq(documentsTable.userId, userId)))
+        .for("update");
+      if (!before) return null;
+      const oldItems = await tx.select().from(documentItemsTable).where(eq(documentItemsTable.documentId, before.id)).orderBy(documentItemsTable.id);
+      const beforeEffect = storedEffectOf(before, oldItems);
+
+      const nextCustomer = rest.customerId !== undefined ? rest.customerId : before.customerId;
+      const nextVendor = rest.vendorId !== undefined ? rest.vendorId : before.vendorId;
+      if (!(await ownsAll(tx, userId, [nextCustomer, nextVendor], (items ?? oldItems).map((i) => i.productId)))) return refused;
+
       const [doc] = await tx
         .update(documentsTable)
         .set(updates)
-        .where(and(eq(documentsTable.id, idParsed.data.id), eq(documentsTable.userId, userId)))
+        .where(and(eq(documentsTable.id, before.id), eq(documentsTable.userId, userId)))
         .returning();
-      if (!doc) return null;
 
       // The update above is scoped to the caller, so the splits are only replaced on their own document.
       let docSplits: SplitRow[];
@@ -368,19 +474,25 @@ router.patch("/:id", async (req, res) => {
         docSplits = (await loadSplits(userId, [doc.id], tx)).get(doc.id) ?? [];
       }
 
+      let docItems: ItemRow[];
       if (items) {
         await tx.delete(documentItemsTable).where(eq(documentItemsTable.documentId, doc.id));
-        const insertedItems = await tx
+        docItems = await tx
           .insert(documentItemsTable)
           .values(items.map((it) => toItemRow(doc.id, it)))
           .returning();
-        return { doc, docItems: insertedItems, docSplits };
+      } else {
+        docItems = oldItems;
       }
-      const docItems = await tx.select().from(documentItemsTable).where(eq(documentItemsTable.documentId, doc.id));
-      return { doc, docItems, docSplits };
+      await settleDocument(tx, userId, beforeEffect, doc, docItems);
+      return { status: 200 as const, doc, docItems, docSplits };
     });
     if (!result) {
       res.status(404).json({ error: "Not found" });
+      return;
+    }
+    if (result.status !== 200) {
+      res.status(result.status).json({ error: result.error });
       return;
     }
     res.json(fmt(result.doc, result.docItems, result.docSplits));
@@ -401,10 +513,14 @@ router.delete("/:id", async (req, res) => {
     const deleted = await db.transaction(async (tx) => {
       // Confirm the document belongs to the caller before touching its items (tenant isolation).
       const [doc] = await tx
-        .select({ id: documentsTable.id })
+        .select()
         .from(documentsTable)
-        .where(and(eq(documentsTable.id, parsed.data.id), eq(documentsTable.userId, userId)));
+        .where(and(eq(documentsTable.id, parsed.data.id), eq(documentsTable.userId, userId)))
+        .for("update");
       if (!doc) return false;
+      const items = await tx.select().from(documentItemsTable).where(eq(documentItemsTable.documentId, doc.id));
+      // Whatever the document did to the balances and stock is undone.
+      await applyEffect(tx, userId, activityOf({ ...doc, status: "Cancelled" }), storedEffectOf(doc, items), NO_EFFECT);
       await tx.delete(documentItemsTable).where(eq(documentItemsTable.documentId, doc.id));
       await tx
         .delete(documentsTable)

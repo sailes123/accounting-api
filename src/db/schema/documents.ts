@@ -1,6 +1,7 @@
 import { pgTable, text, serial, timestamp, numeric, integer } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
+import { productsTable } from "./products";
 
 // A "document" is any of: sales order, purchase order, sales invoice,
 // purchase invoice, sales return, purchase return. They all share the same
@@ -38,6 +39,8 @@ export const documentsTable = pgTable("documents", {
   status: text("status").notNull().default("Pending"),
   linkedDocNo: text("linked_doc_no"),
   paymentSplit: text("payment_split"),
+  // What this document added to its party's ledger balance (see lib/document-posting.ts). Reversed when it changes.
+  ledgerEffect: numeric("ledger_effect", { precision: 14, scale: 2 }).notNull().default("0"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -55,6 +58,10 @@ export const documentItemsTable = pgTable("document_items", {
   // `discount` is a percentage when discountType = "percent", otherwise a fixed amount.
   discount: numeric("discount", { precision: 12, scale: 2 }).notNull().default("0"),
   discountType: text("discount_type", { enum: LINE_DISCOUNT_TYPES }).notNull().default("percent"),
+  /** The product this line sells or buys. Null for a line typed in by hand. */
+  productId: integer("product_id").references(() => productsTable.id, { onDelete: "set null" }),
+  /** Change to the product's stock made by this line, signed. Reversed when the document changes. */
+  stockEffect: numeric("stock_effect", { precision: 12, scale: 2 }).notNull().default("0"),
 });
 
 export const insertDocumentSchema = createInsertSchema(documentsTable).omit({
