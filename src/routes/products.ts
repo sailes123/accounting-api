@@ -67,6 +67,8 @@ function fmtActivity(a: typeof productStockActivitiesTable.$inferSelect) {
     purchasePrice: a.purchasePrice === null ? null : Number(a.purchasePrice),
     adjustedDate: a.adjustedDate,
     remarks: a.remarks,
+    reference: a.reference,
+    partyName: a.partyName,
     createdAt: a.createdAt.toISOString(),
   };
 }

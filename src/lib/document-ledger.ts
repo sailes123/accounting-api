@@ -18,13 +18,21 @@ export interface StoredEffect {
 
 export const NO_EFFECT: StoredEffect = { partyId: null, ledger: 0, stock: [] };
 
-/** Activity label shown in a product's stock history, per document type. */
+/** Activity type shown in a product's stock history, per document type (the stock filters match these). */
 export const STOCK_ACTIVITY: Record<string, string> = {
-  sales_invoice: "Sold",
-  purchase_invoice: "Purchased",
+  sales_invoice: "Sales Invoice",
+  purchase_invoice: "Purchase",
   sales_return: "Sales Return",
   purchase_return: "Purchase Return",
 };
+
+/** What a stock history line says about the document that caused it. */
+export interface ActivityMeta {
+  type: string;
+  reference: string | null;
+  partyName: string | null;
+  remarks: string | null;
+}
 
 const paisa = (rupees: number) => Math.round((rupees + Number.EPSILON) * 100);
 
@@ -49,7 +57,7 @@ export async function ownsAll(tx: Tx, userId: number, partyIds: (number | null |
  * Moves the party balances and product stock from `before` to `after`. Product stock changes are
  * logged in the product's stock history, one line per product.
  */
-export async function applyEffect(tx: Tx, userId: number, label: string, before: StoredEffect, after: StoredEffect): Promise<void> {
+export async function applyEffect(tx: Tx, userId: number, meta: ActivityMeta, before: StoredEffect, after: StoredEffect): Promise<void> {
   // Party balances, in paisa so the sums stay exact.
   const ledger = new Map<number, number>();
   const addLedger = (partyId: number | null, rupees: number) => {
@@ -84,11 +92,13 @@ export async function applyEffect(tx: Tx, userId: number, label: string, before:
     await tx.insert(productStockActivitiesTable).values({
       productId,
       userId,
-      type: label,
+      type: meta.type,
       change: delta.toFixed(2),
       quantityAfter: updated.stock,
       adjustedDate: new Date().toISOString().slice(0, 10),
-      remarks: null,
+      remarks: meta.remarks,
+      reference: meta.reference,
+      partyName: meta.partyName,
     });
   }
 }

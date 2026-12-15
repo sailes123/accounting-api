@@ -40,6 +40,10 @@ export const productStockActivitiesTable = pgTable("product_stock_activities", {
   purchasePrice: numeric("purchase_price", { precision: 12, scale: 2 }),
   adjustedDate: text("adjusted_date"),
   remarks: text("remarks"),
+  /** Number of the document that moved the stock (e.g. INV-2026-001), when a sale or purchase did. */
+  reference: text("reference"),
+  /** The customer or vendor on that document. */
+  partyName: text("party_name"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 

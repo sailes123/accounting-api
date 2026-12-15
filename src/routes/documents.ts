@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { db, documentsTable, documentItemsTable, documentPaymentSplitsTable } from "../db";
+import { db, documentsTable, documentItemsTable, documentPaymentSplitsTable, partiesTable } from "../db";
 import { eq, desc, and, inArray, sql } from "drizzle-orm";
 import {
   CreateDocumentBody,
@@ -12,7 +12,7 @@ import {
 import { resolvePagination, buildMeta } from "../lib/pagination";
 import { amountMatchesSplits, fmtSplit, splitTotal } from "../lib/payment-splits";
 import { computePosting, isPosted, type Posting, type PostingDocType, type PostingLine } from "../lib/document-posting";
-import { applyEffect, NO_EFFECT, ownsAll, STOCK_ACTIVITY, type StoredEffect } from "../lib/document-ledger";
+import { applyEffect, NO_EFFECT, ownsAll, STOCK_ACTIVITY, type ActivityMeta, type StoredEffect } from "../lib/document-ledger";
 import type { z } from "zod";
 
 type UpdateDocumentInput = z.infer<typeof UpdateDocumentBody>;
@@ -141,10 +141,17 @@ function storedEffectOf(doc: DocRow, items: ItemRow[]): StoredEffect {
   };
 }
 
-const activityOf = (doc: Pick<DocRow, "docType" | "docNo" | "sn" | "status">) => {
-  const what = `${STOCK_ACTIVITY[doc.docType] ?? "Document"} ${doc.docNo || doc.sn}`;
-  return isPosted(doc.status) ? what : `Reversed ${what}`;
-};
+/** The stock history line for a document; `remarks` says why it moved (cancelled, deleted). */
+async function activityOf(tx: Tx, doc: Pick<DocRow, "docType" | "docNo" | "sn" | "status" | "customerId" | "vendorId">, remarks: string | null): Promise<ActivityMeta> {
+  const partyId = doc.customerId ?? doc.vendorId ?? null;
+  const [party] = partyId === null ? [] : await tx.select({ name: partiesTable.name }).from(partiesTable).where(eq(partiesTable.id, partyId));
+  return {
+    type: STOCK_ACTIVITY[doc.docType] ?? "Document",
+    reference: doc.docNo || doc.sn || null,
+    partyName: party?.name ?? null,
+    remarks,
+  };
+}
 
 /**
  * Store what a saved document now does to the books and move the party balance and stock from
@@ -173,7 +180,7 @@ async function settleDocument(tx: Tx, userId: number, before: StoredEffect, doc:
       .set({ stockEffect: posting.lineStockEffects[i].toFixed(2) })
       .where(eq(documentItemsTable.id, item.id));
   }
-  await applyEffect(tx, userId, activityOf(doc), before, {
+  await applyEffect(tx, userId, await activityOf(tx, doc, isPosted(doc.status) ? null : "Cancelled"), before, {
     partyId: posting.partyId,
     ledger: posting.ledgerEffect,
     stock: items.map((item, i) => ({ productId: item.productId, change: posting.lineStockEffects[i] })),
@@ -520,7 +527,7 @@ router.delete("/:id", async (req, res) => {
       if (!doc) return false;
       const items = await tx.select().from(documentItemsTable).where(eq(documentItemsTable.documentId, doc.id));
       // Whatever the document did to the balances and stock is undone.
-      await applyEffect(tx, userId, activityOf({ ...doc, status: "Cancelled" }), storedEffectOf(doc, items), NO_EFFECT);
+      await applyEffect(tx, userId, await activityOf(tx, doc, "Deleted"), storedEffectOf(doc, items), NO_EFFECT);
       await tx.delete(documentItemsTable).where(eq(documentItemsTable.documentId, doc.id));
       await tx
         .delete(documentsTable)

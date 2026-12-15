@@ -190,6 +190,13 @@
       "when": 1797346941687,
       "tag": "0026_document_ledger_and_stock",
       "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1797348118132,
+      "tag": "0027_stock_activity_reference_party",
+      "breakpoints": true
     }
   ]
 }
